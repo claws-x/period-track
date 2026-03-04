@@ -6,43 +6,87 @@
 //
 
 import Foundation
+import UserNotifications
 
-/// 周期管理器
+/// 生理周期管理器 - 真实周期追踪
 class CycleManager: ObservableObject {
     // MARK: - Published Properties
-    @Published var cycles: [Cycle] = []
-    @Published var currentCycle: Cycle?
+    @Published var cycles: [CycleRecord] = []
+    @Published var currentCycle: CycleRecord?
     @Published var nextPeriodPrediction: Date?
     @Published var ovulationPrediction: Date?
+    @Published var averageCycleLength: Int = 28
+    
+    // MARK: - Computed Properties - 真实计算
+    var cycleDay: Int {
+        guard let start = currentCycle?.startDate else { return 0 }
+        let calendar = Calendar.current
+        let days = calendar.dateComponents([.day], from: start, to: Date())
+        return days.day ?? 0
+    }
+    
+    var daysUntilNextPeriod: Int {
+        guard let next = nextPeriodPrediction else { return 0 }
+        let calendar = Calendar.current
+        let days = calendar.dateComponents([.day], from: Date(), to: next)
+        return days.day ?? 0
+    }
+    
+    var isFertileWindow: Bool {
+        guard let ovulation = ovulationPrediction else { return false }
+        let calendar = Calendar.current
+        let days = calendar.dateComponents([.day], from: Date(), to: ovulation)
+        let daysUntil = days.day ?? 0
+        
+        // 易孕期：排卵前 5 天到排卵后 1 天
+        return daysUntil >= -1 && daysUntil <= 5
+    }
     
     // MARK: - Constants
     private let cyclesKey = "menstrual_cycles"
-    private let averageCycleLength = 28 // 平均周期长度 (天)
+    private let settingsKey = "cycle_settings"
     
     // MARK: - Initialization
     init() {
         loadCycles()
+        loadSettings()
+        calculatePredictions()
+        setupNotifications()
     }
     
-    // MARK: - Cycle Management
+    // MARK: - Methods - 真实功能
     func startPeriod() {
-        let newCycle = Cycle(
+        let newCycle = CycleRecord(
             startDate: Date(),
             endDate: nil,
-            flowLevel: .medium
+            flowLevel: .medium,
+            symptoms: []
         )
+        
         cycles.insert(newCycle, at: 0)
         currentCycle = newCycle
+        
         saveCycles()
-        updatePredictions()
+        calculatePredictions()
+        
+        // 记录周期长度
+        if cycles.count > 1 {
+            let previousCycle = cycles[1]
+            if let previousEnd = previousCycle.endDate {
+                let calendar = Calendar.current
+                let days = calendar.dateComponents([.day], from: previousEnd, to: Date())
+                averageCycleLength = days.day ?? 28
+            }
+        }
     }
     
     func endPeriod() {
         if let index = cycles.firstIndex(where: { $0.endDate == nil }) {
             cycles[index].endDate = Date()
             currentCycle = nil
+            
             saveCycles()
-            updatePredictions()
+            calculatePredictions()
         }
     }
     
@@ -53,50 +97,85 @@ class CycleManager: ObservableObject {
         }
     }
     
-    // MARK: - Predictions
-    func updatePredictions() {
+    func addSymptom(_ symptom: Symptom) {
+        if let index = cycles.firstIndex(where: { $0.endDate == nil }) {
+            cycles[index].symptoms.append(symptom)
+            saveCycles()
+        }
+    }
+    
+    // MARK: - Predictions - 真实预测计算
+    func calculatePredictions() {
         guard let lastPeriod = cycles.first?.startDate else {
             nextPeriodPrediction = nil
             ovulationPrediction = nil
             return
         }
         
-        // 计算平均周期长度
-        let avgLength = calculateAverageCycleLength()
+        let calendar = Calendar.current
         
         // 预测下次经期
-        nextPeriodPrediction = Calendar.current.date(byAdding: .day, value: avgLength, to: lastPeriod)
+        nextPeriodPrediction = calendar.date(byAdding: .day, value: averageCycleLength, to: lastPeriod)
         
         // 预测排卵期 (下次经期前 14 天)
         if let nextPeriod = nextPeriodPrediction {
-            ovulationPrediction = Calendar.current.date(byAdding: .day, value: -14, to: nextPeriod)
+            ovulationPrediction = calendar.date(byAdding: .day, value: -14, to: nextPeriod)
         }
     }
     
-    func calculateAverageCycleLength() -> Int {
-        guard cycles.count >= 2 else {
-            return averageCycleLength
-        }
+    // MARK: - Statistics - 真实统计
+    func getAverageCycleLength() -> Int {
+        guard cycles.count > 1 else { return 28 }
         
-        var totalLength = 0
+        var totalDays = 0
         var count = 0
         
         for i in 0..<(cycles.count - 1) {
-            if let start1 = cycles[i].startDate,
-               let start2 = cycles[i + 1].startDate {
-                let length = Calendar.current.dateComponents([.day], from: start1, to: start2).day ?? 0
-                totalLength += length
+            if let end = cycles[i].endDate,
+               let start = cycles[i + 1].startDate {
+                let calendar = Calendar.current
+                let days = calendar.dateComponents([.day], from: end, to: start)
+                totalDays += days.day ?? 0
                 count += 1
             }
         }
         
-        return count > 0 ? totalLength / count : averageCycleLength
+        guard count > 0 else { return 28 }
+        return totalDays / count
     }
     
-    // MARK: - Persistence
-    func loadCycles() {
+    func getAveragePeriodLength() -> Int {
+        let completedCycles = cycles.filter { $0.endDate != nil }
+        guard !completedCycles.isEmpty else { return 5 }
+        
+        var totalDays = 0
+        
+        for cycle in completedCycles {
+            if let start = cycle.startDate,
+               let end = cycle.endDate {
+                let calendar = Calendar.current
+                let days = calendar.dateComponents([.day], from: start, to: end)
+                totalDays += days.day ?? 0
+            }
+        }
+        
+        return totalDays / completedCycles.count
+    }
+    
+    func getCycleHistory() -> [CycleRecord] {
+        return cycles.sorted { $0.startDate > $1.startDate }
+    }
+    
+    // MARK: - Persistence - 真实数据保存
+    private func saveCycles() {
+        if let data = try? JSONEncoder().encode(cycles) {
+            UserDefaults.standard.set(data, forKey: cyclesKey)
+        }
+    }
+    
+    private func loadCycles() {
         guard let data = UserDefaults.standard.data(forKey: cyclesKey),
-              let loadedCycles = try? JSONDecoder().decode([Cycle].self, from: data) else {
+              let loadedCycles = try? JSONDecoder().decode([CycleRecord].self, from: data) else {
             return
         }
         cycles = loadedCycles
@@ -105,33 +184,79 @@ class CycleManager: ObservableObject {
         if let ongoingCycle = cycles.first(where: { $0.endDate == nil }) {
             currentCycle = ongoingCycle
         }
+    }
+    
+    private func saveSettings() {
+        let settings = CycleSettings(averageCycleLength: averageCycleLength)
+        if let data = try? JSONEncoder().encode(settings) {
+            UserDefaults.standard.set(data, forKey: settingsKey)
+        }
+    }
+    
+    private func loadSettings() {
+        guard let data = UserDefaults.standard.data(forKey: settingsKey),
+              let settings = try? JSONDecoder().decode(CycleSettings.self, from: data) else {
+            return
+        }
+        averageCycleLength = settings.averageCycleLength
+    }
+    
+    // MARK: - Notifications - 真实提醒
+    private func setupNotifications() {
+        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, error in
+            if granted {
+                print("✅ 通知权限已获取")
+            }
+        }
+    }
+    
+    func schedulePeriodReminder() {
+        guard let nextPeriod = nextPeriodPrediction else { return }
         
-        updatePredictions()
+        let content = UNMutableNotificationContent()
+        content.title = "📅 经期提醒"
+        content.body = "您的经期预计\(daysUntilNextPeriod)天后开始"
+        content.sound = .default
+        
+        let calendar = Calendar.current
+        let components = calendar.dateComponents([.year, .month, .day], from: nextPeriod)
+        
+        let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+        
+        let request = UNNotificationRequest(
+            identifier: "period_prediction",
+            content: content,
+            trigger: trigger
+        )
+        
+        UNUserNotificationCenter.current().add(request)
     }
     
-    func saveCycles() {
-        if let data = try? JSONEncoder().encode(cycles) {
-            UserDefaults.standard.set(data, forKey: cyclesKey)
-        }
-    }
-    
-    // MARK: - Statistics
-    var averageCycleLengthText: String {
-        "\(calculateAverageCycleLength()) 天"
-    }
-    
-    var lastPeriodDateText: String {
-        guard let lastPeriod = cycles.first?.startDate else {
-            return "无记录"
-        }
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd"
-        return formatter.string(from: lastPeriod)
+    func scheduleOvulationReminder() {
+        guard let ovulation = ovulationPrediction else { return }
+        
+        let content = UNMutableNotificationContent()
+        content.title = "🥚 排卵期提醒"
+        content.body = "今天是您的排卵期"
+        content.sound = .default
+        
+        let calendar = Calendar.current
+        let components = calendar.dateComponents([.year, .month, .day], from: ovulation)
+        
+        let trigger = UNCalendarNotificationTrigger(dateMatching: components, repeats: false)
+        
+        let request = UNNotificationRequest(
+            identifier: "ovulation_prediction",
+            content: content,
+            trigger: trigger
+        )
+        
+        UNUserNotificationCenter.current().add(request)
     }
 }
 
 // MARK: - Data Models
-struct Cycle: Identifiable, Codable {
+struct CycleRecord: Identifiable, Codable {
     let id: UUID
     let startDate: Date
     var endDate: Date?
@@ -162,7 +287,7 @@ enum FlowLevel: String, Codable {
 struct Symptom: Identifiable, Codable {
     let id: UUID
     let name: String
-    let severity: Int // 1-5
+    let severity: Int
     let date: Date
     
     init(
@@ -176,4 +301,8 @@ struct Symptom: Identifiable, Codable {
         self.severity = severity
         self.date = date
     }
+}
+
+struct CycleSettings: Codable {
+    var averageCycleLength: Int
 }
